@@ -19,3 +19,9 @@
 | `demold_check_next_mold` | 脱模未点检禁开下一模 |
 
 现状：上列规则在 `backend/open_cuts/` 中仅占位注册，主链路已在 `actions_svc` / `qa` / `cure` 中实现部分子集，供后续出题嵌入。
+
+已落地（resincast-07）：`dual_lane_mold_race` 同模具双路抢占用——甲写法为唯一正确性口径，
+`mold_claims` 部分唯一索引 + `BEGIN IMMEDIATE` 事务原子裁决；乙写法影子占模
+（`confirmed=0`）仅经独立函数挂条与升正，升正前正式占用栏为空，工单页显示「影子占模」。
+红测：`tests/rc_f07_claim_jia.py`、`tests/rc_f07_board_yi.py`、`tests/rc_f07_lane_race.py`；
+并发对打：`scripts/race_rc_f07_claim_duel.py`。

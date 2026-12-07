@@ -58,8 +58,12 @@ CREATE TABLE IF NOT EXISTS mold_claims (
   claimed_by TEXT NOT NULL,
   claimed_at TEXT NOT NULL,
   released_at TEXT DEFAULT '',
-  active INTEGER NOT NULL DEFAULT 1
+  active INTEGER NOT NULL DEFAULT 1,
+  confirmed INTEGER NOT NULL DEFAULT 1
 );
+
+-- 一模一活动占用的部分唯一索引由 init_schema 在影子列迁移/去重后建立
+-- （idx_claims_one_active），保证带缺陷期残留双牌的旧库也能完成迁移。
 
 CREATE TABLE IF NOT EXISTS cure_bays (
   id INTEGER PRIMARY KEY,
@@ -143,15 +147,55 @@ def utc_now() -> str:
 def connect(path: Path | None = None) -> sqlite3.Connection:
     p = path or db_path()
     p.parent.mkdir(parents=True, exist_ok=True)
-    conn = sqlite3.connect(str(p), check_same_thread=False)
+    conn = sqlite3.connect(str(p), check_same_thread=False, timeout=10.0)
     conn.row_factory = sqlite3.Row
     conn.execute("PRAGMA foreign_keys = ON")
+    conn.execute("PRAGMA busy_timeout = 10000")
     return conn
 
 
 def init_schema(conn: sqlite3.Connection) -> None:
     conn.executescript(SCHEMA)
+    _migrate_mold_claims_shadow(conn)
     conn.commit()
+
+
+def _migrate_mold_claims_shadow(conn: sqlite3.Connection) -> None:
+    """旧库补影子占模列；历史占用行一律视为已确认的正式占用。"""
+    cols = {r[1] for r in conn.execute("PRAGMA table_info(mold_claims)").fetchall()}
+    if "confirmed" not in cols:
+        conn.execute(
+            "ALTER TABLE mold_claims ADD COLUMN confirmed INTEGER NOT NULL DEFAULT 1"
+        )
+    # 若旧库已残留重复活动占用（缺陷期数据），建唯一索引前先保留最早一张，
+    # 其余红牌摘为非活动，保证唯一索引可建立且蓝牌不被后到者顶替。
+    dupes = conn.execute(
+        """
+        SELECT mold_id FROM mold_claims
+        WHERE active = 1 GROUP BY mold_id HAVING COUNT(*) > 1
+        """
+    ).fetchall()
+    for (mold_id,) in dupes:
+        keep = conn.execute(
+            """
+            SELECT id FROM mold_claims
+            WHERE mold_id = ? AND active = 1 ORDER BY id ASC LIMIT 1
+            """,
+            (mold_id,),
+        ).fetchone()[0]
+        conn.execute(
+            """
+            UPDATE mold_claims SET active = 0, released_at = ?
+            WHERE mold_id = ? AND active = 1 AND id <> ?
+            """,
+            (utc_now(), mold_id, keep),
+        )
+    conn.execute(
+        """
+        CREATE UNIQUE INDEX IF NOT EXISTS idx_claims_one_active
+        ON mold_claims(mold_id) WHERE active = 1
+        """
+    )
 
 
 def _insert_user(conn: sqlite3.Connection, row: dict[str, Any]) -> None:

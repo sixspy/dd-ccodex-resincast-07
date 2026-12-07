@@ -34,6 +34,15 @@ def _job_row(conn: sqlite3.Connection, job_id: int) -> dict[str, Any]:
     return row_to_dict(row)  # type: ignore[return-value]
 
 
+def _mold_status_expr() -> str:
+    """工单页模具占用态：影子占模条不得标成正式占用。"""
+    return (
+        "CASE WHEN mc.id IS NULL THEN m.status "
+        "WHEN mc.confirmed = 0 THEN '影子占模' "
+        "ELSE '占用' END AS mold_status"
+    )
+
+
 def list_jobs(
     conn: sqlite3.Connection,
     *,
@@ -41,31 +50,22 @@ def list_jobs(
     limit: int = 80,
 ) -> list[dict[str, Any]]:
     limit = max(1, min(limit, 200))
-    if status:
-        rows = conn.execute(
-            """
-            SELECT j.*, m.mold_code, r.recipe_code
-            FROM casting_jobs j
-            JOIN molds m ON m.id = j.mold_id
-            JOIN resin_recipes r ON r.id = j.recipe_id
-            WHERE j.status = ?
-            ORDER BY j.updated_at DESC
-            LIMIT ?
-            """,
-            (status, limit),
-        ).fetchall()
-    else:
-        rows = conn.execute(
-            """
-            SELECT j.*, m.mold_code, r.recipe_code
-            FROM casting_jobs j
-            JOIN molds m ON m.id = j.mold_id
-            JOIN resin_recipes r ON r.id = j.recipe_id
-            ORDER BY j.updated_at DESC
-            LIMIT ?
-            """,
-            (limit,),
-        ).fetchall()
+    where = "WHERE j.status = ?" if status else ""
+    params: tuple = (status, limit) if status else (limit,)
+    rows = conn.execute(
+        f"""
+        SELECT j.*, m.mold_code, r.recipe_code, {_mold_status_expr()}
+        FROM casting_jobs j
+        JOIN molds m ON m.id = j.mold_id
+        JOIN resin_recipes r ON r.id = j.recipe_id
+        LEFT JOIN mold_claims mc
+          ON mc.mold_id = j.mold_id AND mc.active = 1 AND mc.job_id = j.id
+        {where}
+        ORDER BY j.updated_at DESC
+        LIMIT ?
+        """,
+        params,
+    ).fetchall()
     return [row_to_dict(r) for r in rows]  # type: ignore[misc]
 
 

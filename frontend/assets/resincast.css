@@ -150,3 +150,26 @@
   border: 1px solid #ffb74d;
   border-radius: 14px;
 }
+.rc-tag {
+  display: inline-block;
+  padding: 0.15rem 0.55rem;
+  border-radius: 999px;
+  font-size: 0.82rem;
+  border: 1px solid transparent;
+  white-space: nowrap;
+}
+.rc-tag.tag-on {
+  background: rgba(198, 40, 40, 0.28);
+  border-color: rgba(239, 83, 80, 0.65);
+  color: #ffcdd2;
+}
+.rc-tag.tag-shadow {
+  background: rgba(255, 183, 77, 0.18);
+  border-color: rgba(255, 183, 77, 0.6);
+  color: #ffe0b2;
+}
+.rc-tag.tag-free {
+  background: rgba(56, 142, 60, 0.22);
+  border-color: rgba(102, 187, 106, 0.55);
+  color: #c8e6c9;
+}

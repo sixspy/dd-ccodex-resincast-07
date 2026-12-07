@@ -13,6 +13,13 @@
       "password": "qa-demo",
       "display_name": "质检乙组",
       "role": "qa"
+    },
+    {
+      "id": 3,
+      "username": "cast03",
+      "password": "cast03",
+      "display_name": "冷铸丙班",
+      "role": "operator"
     }
   ],
   "resin_recipes": [

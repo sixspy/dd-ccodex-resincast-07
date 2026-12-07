@@ -19,6 +19,19 @@ from backend.inventory import pails as pail_svc
 from backend.rules import RuleError, require_non_empty, require_positive
 from backend import validators as vld
 
+# 甲写法口径：占模挂牌与模具正式占用在同一数据库事务内提交，
+# 并发双路由 mold_claims 的部分唯一索引在提交点原子裁决。
+CLAIM_RACE_MESSAGE = "同模具双路抢占用：已有活动占用"
+
+
+def _active_claim_row(conn: sqlite3.Connection, mold_id: int, job_id: int | None = None):
+    sql = "SELECT * FROM mold_claims WHERE mold_id = ? AND active = 1"
+    params: tuple = (mold_id,)
+    if job_id is not None:
+        sql += " AND job_id <> ?"
+        params = (mold_id, job_id)
+    return conn.execute(sql, params).fetchone()
+
 
 def claim_mold(
     conn: sqlite3.Connection,
@@ -29,45 +42,128 @@ def claim_mold(
     operator: str,
 ) -> dict[str, Any]:
     lane_val = vld.lint_lane(require_non_empty(lane, "车道不能为空"))
-    mold = conn.execute("SELECT * FROM molds WHERE id = ?", (mold_id,)).fetchone()
-    if not mold:
-        raise RuleError("模具不存在")
-    job = job_svc.get_job(conn, job_id)
-    if int(job["mold_id"]) != int(mold_id):
-        raise RuleError("工单与模具不匹配")
-    active = conn.execute(
-        """
-        SELECT * FROM mold_claims
-        WHERE mold_id = ? AND active = 1 AND job_id <> ?
-        """,
-        (mold_id, job_id),
-    ).fetchone()
-    if active:
-        raise RuleError("同模具双路抢占用：已有活动占用")
-    own = conn.execute(
-        """
-        SELECT * FROM mold_claims
-        WHERE mold_id = ? AND job_id = ? AND active = 1
-        """,
-        (mold_id, job_id),
-    ).fetchone()
-    if own:
-        return {"ok": True, "claim_id": own["id"], "message": "已占用"}
-    now = utc_now()
-    cur = conn.execute(
-        """
-        INSERT INTO mold_claims (mold_id, job_id, lane, claimed_by, claimed_at, active)
-        VALUES (?,?,?,?,?,1)
-        """,
-        (mold_id, job_id, lane_val, operator, now),
-    )
-    conn.execute(
-        "UPDATE molds SET status = '占用', last_job_id = ? WHERE id = ?",
-        (job_id, mold_id),
-    )
-    job_svc.append_timeline(conn, job_id, "占模", f"模具 {mold['mold_code']} 车道 {lane_val}")
-    conn.commit()
+    try:
+        # BEGIN IMMEDIATE：进场即取写锁，把“查占用—插牌—改模具态”
+        # 收成一个串行化事务，杜绝两路同时读空后双双插入。
+        conn.execute("BEGIN IMMEDIATE")
+        mold = conn.execute("SELECT * FROM molds WHERE id = ?", (mold_id,)).fetchone()
+        if not mold:
+            raise RuleError("模具不存在")
+        job = job_svc.get_job(conn, job_id)
+        if int(job["mold_id"]) != int(mold_id):
+            raise RuleError("工单与模具不匹配")
+        if _active_claim_row(conn, mold_id, job_id):
+            raise RuleError(CLAIM_RACE_MESSAGE)
+        own = conn.execute(
+            """
+            SELECT * FROM mold_claims
+            WHERE mold_id = ? AND job_id = ? AND active = 1
+            """,
+            (mold_id, job_id),
+        ).fetchone()
+        if own:
+            conn.rollback()  # 幂等重入：无写入，结束事务释放写锁
+            return {"ok": True, "claim_id": own["id"], "message": "已占用"}
+        now = utc_now()
+        try:
+            cur = conn.execute(
+                """
+                INSERT INTO mold_claims
+                    (mold_id, job_id, lane, claimed_by, claimed_at, active, confirmed)
+                VALUES (?,?,?,?,?,1,1)
+                """,
+                (mold_id, job_id, lane_val, operator, now),
+            )
+        except sqlite3.IntegrityError as exc:
+            # 唯一索引在提交点兜底：后到一路整笔驳回，正式占用行零改。
+            raise RuleError(CLAIM_RACE_MESSAGE) from exc
+        conn.execute(
+            "UPDATE molds SET status = '占用', last_job_id = ? WHERE id = ?",
+            (job_id, mold_id),
+        )
+        job_svc.append_timeline(conn, job_id, "占模", f"模具 {mold['mold_code']} 车道 {lane_val}")
+        conn.commit()
+    except Exception:
+        conn.rollback()
+        raise
     return {"ok": True, "claim_id": cur.lastrowid}
+
+
+def place_shadow_claim(
+    conn: sqlite3.Connection,
+    *,
+    mold_id: int,
+    job_id: int,
+    lane: str,
+    operator: str,
+) -> dict[str, Any]:
+    """乙写法：尚未确认的占模只留影子条，正式占用栏保持空闲。"""
+    lane_val = vld.lint_lane(require_non_empty(lane, "车道不能为空"))
+    try:
+        conn.execute("BEGIN IMMEDIATE")
+        mold = conn.execute("SELECT * FROM molds WHERE id = ?", (mold_id,)).fetchone()
+        if not mold:
+            raise RuleError("模具不存在")
+        job = job_svc.get_job(conn, job_id)
+        if int(job["mold_id"]) != int(mold_id):
+            raise RuleError("工单与模具不匹配")
+        if _active_claim_row(conn, mold_id):
+            raise RuleError(CLAIM_RACE_MESSAGE)
+        now = utc_now()
+        try:
+            cur = conn.execute(
+                """
+                INSERT INTO mold_claims
+                    (mold_id, job_id, lane, claimed_by, claimed_at, active, confirmed)
+                VALUES (?,?,?,?,?,1,0)
+                """,
+                (mold_id, job_id, lane_val, operator, now),
+            )
+        except sqlite3.IntegrityError as exc:
+            raise RuleError(CLAIM_RACE_MESSAGE) from exc
+        # 升正前正式占用栏仍空：molds.status 不动。
+        job_svc.append_timeline(
+            conn, job_id, "影子占模", f"模具 {mold['mold_code']} 车道 {lane_val} 待确认"
+        )
+        conn.commit()
+    except Exception:
+        conn.rollback()
+        raise
+    return {"ok": True, "claim_id": cur.lastrowid, "confirmed": 0}
+
+
+def confirm_shadow_claim(
+    conn: sqlite3.Connection, *, job_id: int, operator: str
+) -> dict[str, Any]:
+    """影子条确认归属本工单后原子升正：同一事务内翻 confirmed 并占正式栏。"""
+    try:
+        conn.execute("BEGIN IMMEDIATE")
+        claim = conn.execute(
+            "SELECT * FROM mold_claims WHERE job_id = ? AND active = 1",
+            (job_id,),
+        ).fetchone()
+        if not claim:
+            raise RuleError("无影子占模可确认")
+        if int(claim["confirmed"]) == 1:
+            conn.rollback()  # 已升正：无写入，结束事务释放写锁
+            return {"ok": True, "claim_id": claim["id"], "message": "已是正式占用"}
+        # 升正前再核一次：唯一索引保证同模没有第二张活动牌
+        rival = _active_claim_row(conn, int(claim["mold_id"]), job_id)
+        if rival:
+            raise RuleError(CLAIM_RACE_MESSAGE)
+        conn.execute(
+            "UPDATE mold_claims SET confirmed = 1 WHERE id = ?", (claim["id"],)
+        )
+        conn.execute(
+            "UPDATE molds SET status = '占用', last_job_id = ? WHERE id = ?",
+            (job_id, claim["mold_id"]),
+        )
+        job_svc.append_timeline(conn, job_id, "占模确认", "影子占模已升正为正式占用")
+        conn.commit()
+    except Exception:
+        conn.rollback()
+        raise
+    return {"ok": True, "claim_id": claim["id"], "confirmed": 1}
 
 
 def release_mold_claim(conn: sqlite3.Connection, job_id: int, operator: str) -> None:
@@ -109,10 +205,11 @@ def start_pour(
         raise RuleError("真空未达线禁开浇注")
     vac = vld.check_vacuum_reading(require_positive(vacuum_kpa, "真空度读数无效"))
     claim = conn.execute(
-        "SELECT id FROM mold_claims WHERE job_id = ? AND active = 1", (job_id,)
+        "SELECT id FROM mold_claims WHERE job_id = ? AND active = 1 AND confirmed = 1",
+        (job_id,),
     ).fetchone()
     if not claim:
-        raise RuleError("须先占模具再开浇注")
+        raise RuleError("须先占模具并确认占用后再开浇注")
     if not clamp_ok or not int(mold["clamp_sensor_ok"]):
         raise RuleError("模具未合模到位禁开浇注")
     now = utc_now()
